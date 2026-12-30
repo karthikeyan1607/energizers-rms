@@ -9,6 +9,7 @@ export const useRmsStore = create((set, get) => ({
   config: null,
   previewRows: [],
   overtimeEntries: [],
+  defaultMapperConfig: { version: '', mappings: [] },
   loading: true,
   error: '',
   notice: '',
@@ -17,7 +18,7 @@ export const useRmsStore = create((set, get) => ({
   load: async ({ silent = false } = {}) => {
     set((state) => ({ loading: silent ? state.loading : true, error: '' }));
     try {
-      const [dashboard, resources, programs, periods, config, previewRows, snapshots, overtimeEntries] = await Promise.all([
+      const [dashboard, resources, programs, periods, config, previewRows, snapshots, overtimeEntries, defaultMapperConfig] = await Promise.all([
         api.dashboard(),
         api.resources(),
         api.programs(),
@@ -26,8 +27,9 @@ export const useRmsStore = create((set, get) => ({
         api.preview(),
         api.listSnapshots(),
         api.overtimeEntries(),
+        api.defaultMapper(),
       ]);
-      set({ dashboard, resources, programs, periods, config, previewRows, snapshots, overtimeEntries, loading: false });
+      set({ dashboard, resources, programs, periods, config, previewRows, snapshots, overtimeEntries, defaultMapperConfig, loading: false });
     } catch (error) {
       set({ error: error.message, loading: false });
     }
@@ -134,6 +136,40 @@ export const useRmsStore = create((set, get) => ({
   deleteOvertimeEntry: async (id) => {
     await get().runAction(() => api.deleteOvertimeEntry(id), { notice: 'OT entry deleted.' });
     await get().load({ silent: true });
+  },
+
+  importDefaultMapper: async (file) => {
+    const result = await get().runAction(() => api.importDefaultMapper(file));
+    const { importReport, ...config } = result;
+    const notice = importReport.skipped_rows
+      ? `Default Mapper imported with warnings: ${importReport.loaded_rows} mapping row(s) loaded; ${importReport.skipped_rows} row(s) skipped.`
+      : `Default Mapper saved: ${config.mappings.length} mapping row(s).`;
+    set({ defaultMapperConfig: config, notice, error: '' });
+    return result;
+  },
+
+  saveDefaultMapperMapping: async (entry, editIndex = null) => {
+    const config = await get().runAction(() => api.saveDefaultMapperMapping(entry, editIndex));
+    set({ defaultMapperConfig: config, notice: editIndex === null ? 'Default Mapper mapping added.' : 'Default Mapper mapping updated.', error: '' });
+    return config;
+  },
+
+  deleteDefaultMapperMapping: async (index) => {
+    const config = await get().runAction(() => api.deleteDefaultMapperMapping(index));
+    set({ defaultMapperConfig: config, notice: 'Default Mapper mapping deleted.', error: '' });
+    return config;
+  },
+
+  exportDefaultMapper: async () => get().runAction(() => api.exportDefaultMapper()),
+
+  applyDefaultMapper: async () => {
+    const summary = await get().runAction(() => api.applyDefaultMapper());
+    set({
+      notice: `Default Mapper applied successfully — Resources processed: ${summary.resources_processed}; Existing stories adjusted: ${summary.stories_adjusted}; Planning rows created: ${summary.planning_rows_created}; Resources skipped: ${summary.resources_skipped}.`,
+      error: '',
+    });
+    await get().load({ silent: true });
+    return summary;
   },
 
   saveSnapshot: async () => {

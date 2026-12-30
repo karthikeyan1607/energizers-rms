@@ -103,9 +103,46 @@ button { cursor: pointer; }
 .ot-summary-stat { display: grid; gap: 3px; min-width: 150px; padding: 8px 12px; border: 1px solid #d7e1ec; border-radius: 7px; background: #f8fafc; }
 .ot-summary-stat span { color: #667991; font-size: 11px; font-weight: 600; }
 .ot-summary-stat strong { color: #102b4e; font-size: 18px; font-weight: 700; }
+.mapper-modal-backdrop { position: fixed; inset: 0; z-index: 30; display: grid; place-items: center; padding: 18px; background: rgba(14, 30, 49, .42); }
+.mapper-modal { display: flex; width: min(720px, 100%); max-height: min(82vh, 760px); flex-direction: column; gap: 14px; overflow: hidden; padding: 18px; border: 1px solid #d7e1ec; border-radius: 9px; background: #fff; box-shadow: 0 18px 48px rgba(17, 37, 61, .2); }
+.mapper-modal-header, .mapper-modal-actions, .mapper-modal-footer { display: flex; align-items: center; gap: 10px; }
+.mapper-modal-header { justify-content: space-between; }
+.mapper-modal-header h2 { margin: 0; color: #102b4e; font-size: 17px; font-weight: 700; }
+.mapper-modal-header p { margin: 3px 0 0; color: #667991; font-size: 12px; }
+.mapper-modal-actions { flex-wrap: wrap; }
+.mapper-modal-count { margin-left: auto; color: #667991; font-size: 12px; }
+.mapper-file-button { position: relative; overflow: hidden; cursor: pointer; }
+.mapper-file-button input { position: absolute; inset: 0; cursor: pointer; opacity: 0; }
+.mapper-mappings-list { min-height: 120px; flex: 1 1 auto; }
+.mapper-mappings-list .data-table { min-width: 560px; }
+.mapper-editor { display: flex; flex-wrap: wrap; align-items: end; gap: 9px; padding: 10px; border: 1px solid #d7e1ec; border-radius: 7px; background: #f7faff; }
+.mapper-editor-field { display: grid; flex: 1 1 150px; gap: 4px; color: #344b69; font-size: 11px; font-weight: 600; }
+.mapper-editor-input { width: 100%; min-width: 0; height: 36px; }
+.mapper-percentage-field { flex-basis: 110px; }
+.mapper-editor-actions, .mapper-row-actions { display: inline-flex; align-items: center; gap: 6px; }
+.mapper-row-action { width: 29px; height: 29px; }
+.mapper-delete-action { color: #a42b37; }
+.mapper-delete-action:hover { border-color: #f2c7cb; background: #fff5f5; }
+.mapper-modal-error { max-height: 110px; overflow: auto; white-space: pre-line; border: 1px solid #f2c7cb; border-radius: 6px; background: #fff5f5; padding: 8px 10px; color: #a42b37; font-size: 12px; }
+.mapper-import-warning { max-height: 120px; overflow: auto; border: 1px solid #ecd99e; border-radius: 6px; background: #fff9e9; padding: 8px 10px; color: #684b11; font-size: 12px; }
+.mapper-import-warning strong { display: block; margin-bottom: 3px; }
+.mapper-modal-footer { justify-content: space-between; color: #667991; font-size: 11px; }
+.mapper-modal-footer button:disabled { cursor: not-allowed; opacity: .5; }
+.icon-button { display: grid; width: 34px; height: 34px; flex: 0 0 auto; place-items: center; border: 1px solid #d0dce9; border-radius: 6px; background: #fff; color: #1b3556; }
+.icon-button:hover { background: #f3f7fc; }
 .capacity-callout { margin-left: auto; gap: 8px; min-height: 38px; padding: 0 16px; border: 1px solid #ecd99e; border-radius: 7px; background: #fff8e8; color: #674914; font-size: 12px; }
 .capacity-callout svg { color: #c88708; }
 .capacity-callout strong { color: #754607; }
+.sitra-footer { position: relative; min-height: 28px; justify-content: center; flex-wrap: wrap; text-align: center; }
+.footer-about { position: relative; display: inline-flex; align-items: center; }
+.footer-about summary { display: grid; width: 19px; height: 19px; place-items: center; list-style: none; cursor: pointer; color: #315b89; }
+.footer-about summary::-webkit-details-marker { display: none; }
+.footer-about summary:focus-visible { outline: 2px solid #2c6eb8; outline-offset: 2px; border-radius: 50%; }
+.footer-popover { position: absolute; right: 0; bottom: calc(100% + 8px); z-index: 40; display: none; width: min(310px, calc(100vw - 32px)); gap: 6px; padding: 12px 14px; border: 1px solid #d6e0eb; border-radius: 7px; background: #fff; box-shadow: 0 8px 24px rgba(17, 37, 61, .18); color: #344b69; font-size: 12px; line-height: 1.45; }
+.footer-about[open] .footer-popover, .footer-about:hover .footer-popover, .footer-about:focus-within .footer-popover { display: grid; }
+.footer-popover > strong:first-child { color: #102b4e; font-size: 13px; }
+.footer-popover p { margin: 0 0 3px; }
+.footer-popover a { color: #1559aa; text-decoration: underline; }
 
 .metric-card { min-height: 106px; display: flex; align-items: center; gap: 13px; padding: 14px 15px; border: 1px solid #d5e0eb; border-radius: 9px; background: #fff; box-shadow: 0 2px 8px rgba(29,53,82,.05); }
 .metric-card-blue { background: #f0f6ff; border-color: #cbdcf1; }
@@ -223,6 +260,13 @@ button { cursor: pointer; }
   border-color: rgba(255, 255, 255, 0.44);
 }
 
+.allocation-resource-heading { display: grid; gap: 5px; }
+.allocation-resource-heading-top { display: flex; align-items: center; justify-content: space-between; gap: 5px; }
+.allocation-resource-heading-top .sort-toggle { margin-left: 0; flex: 0 0 auto; }
+.allocation-resource-search { width: 100%; min-width: 0; height: 25px; border: 1px solid #b8c9dc; border-radius: 4px; background: #fff; padding: 2px 6px; color: #17365d; font-size: 11px; font-weight: 450; }
+.allocation-resource-search::placeholder { color: #6a7d95; }
+.allocation-resource-search:focus { outline: 2px solid #8bb9e7; outline-offset: 1px; }
+
 .cell-input {
   width: 100%;
   min-width: 72px;
@@ -279,6 +323,9 @@ button[title="Clear Current Planning"]:hover { border-color: #d98b92; background
   .upload-action { margin-left: 53px; width: calc(100% - 53px); }
   .program-management-form { flex-wrap: wrap; }
   .ot-entry-form { grid-template-columns: 1fr; }
+  .mapper-modal { padding: 12px; }
+  .mapper-modal-footer { align-items: stretch; flex-direction: column; }
+  .mapper-modal-actions .mapper-modal-count { flex-basis: 100%; margin-left: 0; }
   .program-management-form .field-label { flex-basis: 130px; }
   .program-action-add, .program-action-remove { margin-left: auto; }
   .section-card { padding: 12px; }

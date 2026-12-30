@@ -1,4 +1,5 @@
 const STORAGE_KEY = 'energizers-rms-state-v1';
+const DEFAULT_MAPPER_STORAGE_KEY = 'energizers-rms-default-mapper-v1';
 const SNAPSHOT_PREFIX = 'snapshot_';
 const DEFAULT_MONTH_INDEX = 4;
 const DEFAULT_YEAR = 2026;
@@ -28,6 +29,52 @@ function normalizeMatch(value) {
 
 function normalizeEmail(value) {
   return String(value || '').trim().toLowerCase();
+}
+
+function parseExactDecimal(value) {
+  const match = String(value ?? '').trim().match(/^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:e([+-]?\d+))?$/i);
+  if (!match) return null;
+  const integerPart = match[2] || '0';
+  const fractionalPart = match[4] ?? match[3] ?? '';
+  const exponent = Number(match[5] || 0);
+  if (!Number.isSafeInteger(exponent) || Math.abs(exponent) > 100) return null;
+  let coefficient = BigInt(`${integerPart}${fractionalPart}` || '0');
+  if (match[1] === '-') coefficient *= -1n;
+  let scale = fractionalPart.length - exponent;
+  if (scale < 0) {
+    coefficient *= 10n ** BigInt(-scale);
+    scale = 0;
+  }
+  while (scale > 0 && coefficient % 10n === 0n) {
+    coefficient /= 10n;
+    scale -= 1;
+  }
+  return { coefficient, scale };
+}
+
+function decimalUnits(decimal, scale) {
+  if (!decimal || scale < decimal.scale) throw new Error('Unsupported decimal precision.');
+  return decimal.coefficient * (10n ** BigInt(scale - decimal.scale));
+}
+
+function exactDecimalString(value) {
+  const decimal = parseExactDecimal(value);
+  if (!decimal) return '';
+  const negative = decimal.coefficient < 0n;
+  const digits = String(negative ? -decimal.coefficient : decimal.coefficient).padStart(decimal.scale + 1, '0');
+  if (!decimal.scale) return `${negative ? '-' : ''}${digits}`;
+  const split = digits.length - decimal.scale;
+  return `${negative ? '-' : ''}${digits.slice(0, split)}.${digits.slice(split)}`;
+}
+
+function mapperVersion(mappings) {
+  const value = JSON.stringify(mappings);
+  let hash = 2166136261;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `mapper-${(hash >>> 0).toString(16)}`;
 }
 
 function mergeStoryTitles(...values) {
@@ -105,6 +152,387 @@ export function writeState(state) {
   return state;
 }
 
+export function getDefaultMapperConfig() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(DEFAULT_MAPPER_STORAGE_KEY) || 'null');
+    return saved && Array.isArray(saved.mappings) ? saved : { version: '', mappings: [] };
+  } catch {
+    return { version: '', mappings: [] };
+  }
+}
+
+function validateMapperEntries(state, entries, { skipUnknownResources = false } = {}) {
+  if (!Array.isArray(entries) || entries.length === 0) throw new Error('Default Mapper CSV contains no mapping rows.');
+  const errors = [];
+  const mappings = [];
+  const duplicateKeys = new Set();
+  const groups = new Map();
+
+  entries.forEach((entry, index) => {
+    const rowNumber = Number(entry.csv_row_number) || index + 2;
+    const suppliedName = normalizeName(entry.resource_name);
+    const tenroxCode = normalizeName(entry.tenrox_code);
+    const percentageText = String(entry.percentage ?? '').trim();
+    if (!suppliedName) {
+      errors.push(`Row ${rowNumber}: Resource Name is required.`);
+      return;
+    }
+    const resource = findResourceByName(state, suppliedName);
+    if (!resource && !skipUnknownResources) {
+      errors.push(`Row ${rowNumber}: Resource "${suppliedName}" was not found in Resource Master.`);
+      return;
+    }
+    if (!resource && skipUnknownResources) return;
+    const parsedPercentage = parseExactDecimal(percentageText);
+    const percentage = Number(percentageText);
+    if (!tenroxCode) errors.push(`Row ${rowNumber}: Tenrox Code is required.`);
+    if (!parsedPercentage || !Number.isFinite(percentage) || percentage <= 0) {
+      errors.push(`Row ${rowNumber}: Percentage must be a positive finite number.`);
+    }
+    if (!tenroxCode || !parsedPercentage || !Number.isFinite(percentage) || percentage <= 0) return;
+
+    const canonicalName = resource?.name || suppliedName;
+    const resourceKey = resource?.id || normalizeMatch(canonicalName);
+    const duplicateKey = `${resourceKey}::${normalizeMatch(tenroxCode)}`;
+    if (duplicateKeys.has(duplicateKey)) {
+      errors.push(`Row ${rowNumber}: Duplicate Resource Name + Tenrox Code combination for "${canonicalName}" and "${tenroxCode}".`);
+      return;
+    }
+    duplicateKeys.add(duplicateKey);
+
+    const mapping = { resource_name: canonicalName, tenrox_code: tenroxCode, percentage: exactDecimalString(percentageText) };
+    mappings.push(mapping);
+    const group = groups.get(resourceKey) || { resource, resource_name: canonicalName, mappings: [], percentage_rows: [] };
+    group.mappings.push(mapping);
+    group.percentage_rows.push({ parsed: parsedPercentage, rowNumber });
+    groups.set(resourceKey, group);
+  });
+
+  groups.forEach((group) => {
+    const scale = Math.max(...group.percentage_rows.map(({ parsed }) => parsed.scale));
+    const total = group.percentage_rows.reduce((sum, { parsed }) => sum + decimalUnits(parsed, scale), 0n);
+    if (total !== 100n * (10n ** BigInt(scale))) {
+      const rowNumbers = group.percentage_rows.map(({ rowNumber }) => rowNumber).join(', ');
+      errors.push(`Rows ${rowNumbers}: Percentages for "${group.resource_name}" must total exactly 100%.`);
+    }
+  });
+
+  if (errors.length) throw new Error(errors.join('\n'));
+  return { mappings, groups: [...groups.values()] };
+}
+
+export function importDefaultMapperRows(state, rows) {
+  if (!Array.isArray(rows) || rows.length === 0) throw new Error('Default Mapper CSV is empty or missing its header row.');
+  const headers = Object.keys(rows[0]);
+  const findHeader = (name) => headers.find((header) => normalizeMatch(header) === normalizeMatch(name));
+  const resourceHeader = findHeader('Resource Name');
+  const tenroxHeader = findHeader('Tenrox Code');
+  const percentageHeader = findHeader('Percentage');
+  const missing = [!resourceHeader && 'Resource Name', !tenroxHeader && 'Tenrox Code', !percentageHeader && 'Percentage'].filter(Boolean);
+  if (missing.length) throw new Error(`Default Mapper CSV is missing required column(s): ${missing.join(', ')}.`);
+
+  const entries = rows.map((row, index) => ({
+    resource_name: row[resourceHeader],
+    tenrox_code: row[tenroxHeader],
+    percentage: row[percentageHeader],
+    csv_row_number: index + 2,
+  }));
+  const knownEntries = [];
+  const unknownRowsByResource = new Map();
+  entries.forEach((entry) => {
+    const resourceName = normalizeName(entry.resource_name);
+    if (findResourceByName(state, resourceName)) {
+      knownEntries.push(entry);
+      return;
+    }
+    if (!resourceName) {
+      knownEntries.push(entry);
+      return;
+    }
+    const key = normalizeMatch(resourceName);
+    const warning = unknownRowsByResource.get(key) || { resource_name: resourceName, row_numbers: [] };
+    warning.row_numbers.push(entry.csv_row_number);
+    unknownRowsByResource.set(key, warning);
+  });
+
+  const validated = knownEntries.length
+    ? validateMapperEntries(state, knownEntries)
+    : { mappings: [], groups: [] };
+  const config = { version: mapperVersion(validated.mappings), mappings: validated.mappings };
+  localStorage.setItem(DEFAULT_MAPPER_STORAGE_KEY, JSON.stringify(config));
+  return {
+    ...config,
+    importReport: {
+      loaded_rows: config.mappings.length,
+      skipped_rows: [...unknownRowsByResource.values()].reduce((sum, item) => sum + item.row_numbers.length, 0),
+      unknown_resources: [...unknownRowsByResource.values()],
+    },
+  };
+}
+
+function normalizeManualMapperEntry(state, entry) {
+  const resourceName = normalizeName(entry.resource_name);
+  const tenroxCode = normalizeName(entry.tenrox_code);
+  const percentageText = String(entry.percentage ?? '').trim();
+  const percentageDecimal = parseExactDecimal(percentageText);
+  const percentage = Number(percentageText);
+  if (!resourceName) throw new Error('Resource Name is required.');
+  if (!tenroxCode) throw new Error('Tenrox Code is required.');
+  if (!percentageDecimal || !Number.isFinite(percentage) || percentage <= 0) {
+    throw new Error('Percentage must be a positive finite number.');
+  }
+  const resource = findResourceByName(state, resourceName);
+  if (!resource) throw new Error(`Resource "${resourceName}" was not found in Resource Master.`);
+  return {
+    resource_name: resource.name,
+    tenrox_code: tenroxCode,
+    percentage: exactDecimalString(percentageText),
+  };
+}
+
+function ensureManualMapperTotalsAtMost100(mappings) {
+  const groups = new Map();
+  mappings.forEach((mapping) => {
+    const key = normalizeMatch(mapping.resource_name);
+    const decimal = parseExactDecimal(mapping.percentage);
+    const group = groups.get(key) || { name: mapping.resource_name, values: [] };
+    group.values.push(decimal);
+    groups.set(key, group);
+  });
+  groups.forEach((group) => {
+    const scale = Math.max(...group.values.map((value) => value.scale));
+    const total = group.values.reduce((sum, value) => sum + decimalUnits(value, scale), 0n);
+    if (total > 100n * (10n ** BigInt(scale))) {
+      throw new Error(`Percentages for "${group.name}" cannot exceed 100%.`);
+    }
+  });
+}
+
+export function saveDefaultMapperMapping(state, entry, editIndex = null) {
+  const current = getDefaultMapperConfig();
+  if (editIndex !== null && (!Number.isInteger(editIndex) || editIndex < 0 || editIndex >= current.mappings.length)) {
+    throw new Error('The selected mapping no longer exists. Refresh the Default Mapper and try again.');
+  }
+  const mapping = normalizeManualMapperEntry(state, entry);
+  const mappings = current.mappings.slice();
+  if (editIndex === null) mappings.push(mapping);
+  else mappings[editIndex] = mapping;
+
+  const duplicateKeys = new Set();
+  mappings.forEach((item) => {
+    const key = `${normalizeMatch(item.resource_name)}::${normalizeMatch(item.tenrox_code)}`;
+    if (duplicateKeys.has(key)) throw new Error(`Duplicate Resource Name + Tenrox Code combination: "${item.resource_name}" and "${item.tenrox_code}".`);
+    duplicateKeys.add(key);
+  });
+  ensureManualMapperTotalsAtMost100(mappings);
+  const config = { version: mapperVersion(mappings), mappings };
+  localStorage.setItem(DEFAULT_MAPPER_STORAGE_KEY, JSON.stringify(config));
+  return config;
+}
+
+export function deleteDefaultMapperMapping(index) {
+  const current = getDefaultMapperConfig();
+  if (!Number.isInteger(index) || index < 0 || index >= current.mappings.length) {
+    throw new Error('The selected mapping no longer exists. Refresh the Default Mapper and try again.');
+  }
+  const mappings = current.mappings.filter((_, rowIndex) => rowIndex !== index);
+  const config = { version: mapperVersion(mappings), mappings };
+  localStorage.setItem(DEFAULT_MAPPER_STORAGE_KEY, JSON.stringify(config));
+  return config;
+}
+
+function mapperGeneratedId(resourceId, tenroxCode, sourceAllocationId = '') {
+  return `mapper:${encodeURIComponent(resourceId)}:${encodeURIComponent(tenroxCode)}:${encodeURIComponent(sourceAllocationId || 'target')}`;
+}
+
+function decimalUnitValue(value, scale) {
+  const decimal = parseExactDecimal(value);
+  if (!decimal || decimal.coefficient <= 0n || decimal.scale > scale) throw new Error('Story Points must be positive valid decimal values.');
+  return decimalUnits(decimal, scale);
+}
+
+function createMapperGeneratedRow({ state, resourceId, tenroxCode, points, version, sourceAllocation = null, scale }) {
+  const sourceWorkItemId = normalizeName(sourceAllocation?.work_item_id);
+  const resolvedProgram = resolveProgramForImport(state, '', tenroxCode);
+  return {
+    id: mapperGeneratedId(resourceId, tenroxCode, sourceAllocation?.id),
+    resource_id: resourceId,
+    program_id: resolvedProgram.program_id,
+    matching_program_ids: resolvedProgram.matching_program_ids,
+    story_points: Number(points) / Number(10n ** BigInt(scale)),
+    user_story_title: `Default Mapper - ${tenroxCode}`,
+    tenrox_code: tenroxCode,
+    mapper_generated: true,
+    mapper_resource_id: resourceId,
+    mapper_tenrox_code: tenroxCode,
+    mapper_source_work_item_id: sourceWorkItemId,
+    mapper_source_allocation_id: sourceAllocation?.id || '',
+    mapper_config_version: version,
+  };
+}
+
+function distributeMapperResource(state, resource, originalRows, previousGeneratedIds, mappings, version) {
+  const sourceRows = originalRows.slice().sort((left, right) => {
+    const leftWorkId = normalizeName(left.work_item_id);
+    const rightWorkId = normalizeName(right.work_item_id);
+    if (leftWorkId && rightWorkId) return leftWorkId.localeCompare(rightWorkId, undefined, { numeric: true }) || String(left.id).localeCompare(String(right.id));
+    if (leftWorkId || rightWorkId) return leftWorkId ? -1 : 1;
+    return String(left.id).localeCompare(String(right.id));
+  });
+  const parsedTargets = mappings.map((mapping) => ({ mapping, percentage: parseExactDecimal(mapping.percentage) }));
+  const parsedStories = sourceRows.map((row) => ({
+    row,
+    points: parseExactDecimal(row.default_mapper_managed ? row.default_mapper_source_points : row.story_points),
+  }));
+  if (parsedStories.some(({ points }) => !points || points.coefficient <= 0n)) {
+    throw new Error(`Resource "${resource.name}" has an invalid or non-positive Story Points value.`);
+  }
+  const scale = Math.max(12, ...parsedTargets.map(({ percentage }) => percentage.scale + 1), ...parsedStories.map(({ points }) => points.scale));
+  if (scale > 15) throw new Error(`Resource "${resource.name}" exceeds the supported safe decimal precision for Default Mapper.`);
+  const stepUnits = 5n * (10n ** BigInt(scale - 1));
+  const percentageScale = Math.max(...parsedTargets.map(({ percentage }) => percentage.scale));
+  const targetBuckets = parsedTargets.map(({ mapping, percentage }, index) => {
+    const denominator = 5n * (10n ** BigInt(percentage.scale));
+    const numerator = percentage.coefficient;
+    const targetUnits = numerator / denominator;
+    const remainder = numerator % denominator;
+    return {
+      mapping,
+      index,
+      targetUnits,
+      remainder: remainder * (10n ** BigInt(percentageScale - percentage.scale)),
+    };
+  });
+  let unitsToDistribute = 20n - targetBuckets.reduce((sum, bucket) => sum + bucket.targetUnits, 0n);
+  targetBuckets.slice().sort((left, right) => (
+    left.remainder === right.remainder ? left.index - right.index : left.remainder > right.remainder ? -1 : 1
+  )).forEach((bucket) => {
+    if (unitsToDistribute > 0n) {
+      bucket.targetUnits += 1n;
+      unitsToDistribute -= 1n;
+    }
+  });
+  if (unitsToDistribute !== 0n) throw new Error(`Resource "${resource.name}" could not be apportioned into half-point targets.`);
+
+  const activeBuckets = targetBuckets.filter((bucket) => bucket.targetUnits > 0n);
+  const storyUnits = parsedStories.map(({ row, points }) => {
+    const rawUnits = decimalUnits(points, scale);
+    const roundedHalfUnits = (rawUnits + (stepUnits / 2n)) / stepUnits;
+    return { row, halfUnits: roundedHalfUnits > 0n ? roundedHalfUnits : 1n };
+  });
+  const assignedStories = targetBuckets.map(() => []);
+  storyUnits.forEach((story, index) => {
+    const bucket = activeBuckets[index % activeBuckets.length];
+    assignedStories[bucket.index].push(story);
+  });
+  const resultRows = [];
+  const createdMapperRows = [];
+
+  const generatedRow = (mapping, halfUnits, sourceAllocation = null) => {
+    const generated = createMapperGeneratedRow({ state, resourceId: resource.id, tenroxCode: mapping.tenrox_code, points: halfUnits * stepUnits, version, sourceAllocation, scale });
+    createdMapperRows.push(generated);
+    return generated;
+  };
+
+  targetBuckets.forEach(({ mapping, targetUnits }, index) => {
+    const bucketStories = assignedStories[index];
+    let existingHalfUnits = bucketStories.reduce((sum, story) => sum + story.halfUnits, 0n);
+    if (existingHalfUnits > targetUnits) {
+      let excess = existingHalfUnits - targetUnits;
+      const reducibleStories = bucketStories.slice().sort((left, right) => (
+        left.halfUnits === right.halfUnits ? String(left.row.id).localeCompare(String(right.row.id)) : left.halfUnits > right.halfUnits ? -1 : 1
+      ));
+      for (const story of reducibleStories) {
+        const reduction = story.halfUnits - 1n < excess ? story.halfUnits - 1n : excess;
+        story.halfUnits -= reduction;
+        excess -= reduction;
+        if (excess === 0n) break;
+      }
+      if (excess > 0n) {
+        throw new Error(`Resource "${resource.name}" has too many existing stories to fit the 10-point half-step target without zero-point rows.`);
+      }
+      existingHalfUnits = targetUnits;
+    }
+
+    bucketStories.forEach(({ row, halfUnits }) => {
+      const points = Number(halfUnits * stepUnits) / Number(10n ** BigInt(scale));
+      resultRows.push({
+        ...row,
+        story_points: points,
+        tenrox_code: mapping.tenrox_code,
+        default_mapper_managed: true,
+        default_mapper_source_points: row.default_mapper_managed ? row.default_mapper_source_points : row.story_points,
+        default_mapper_version: version,
+      });
+    });
+    const missingHalfUnits = targetUnits - existingHalfUnits;
+    if (missingHalfUnits > 0n) {
+      const source = bucketStories[0]?.row || (sourceRows.length ? sourceRows[index % sourceRows.length] : null);
+      resultRows.push(generatedRow(mapping, missingHalfUnits, source));
+    }
+  });
+
+  const actualByCode = new Map(targetBuckets.map(({ mapping }) => [mapping.tenrox_code, 0n]));
+  resultRows.forEach((row) => {
+    if (!actualByCode.has(row.tenrox_code)) throw new Error(`Resource "${resource.name}" received an unconfigured Tenrox code.`);
+    actualByCode.set(row.tenrox_code, actualByCode.get(row.tenrox_code) + decimalUnitValue(row.story_points, scale));
+  });
+  targetBuckets.forEach(({ mapping, targetUnits }) => {
+    if (actualByCode.get(mapping.tenrox_code) !== targetUnits * stepUnits) {
+      throw new Error(`Resource "${resource.name}" failed Tenrox target validation for ${mapping.tenrox_code}.`);
+    }
+  });
+  if (resultRows.reduce((total, row) => total + decimalUnitValue(row.story_points, scale), 0n) !== 20n * stepUnits) {
+    throw new Error(`Resource "${resource.name}" failed the 10-point total validation.`);
+  }
+
+  const planningRowsCreated = createdMapperRows.filter((row) => !previousGeneratedIds.has(row.id)).length;
+  const storiesAdjusted = resultRows.filter((row) => !row.mapper_generated).filter((row) => {
+    const previous = originalRows.find((original) => original.id === row.id);
+    return previous && (Number(previous.story_points) !== Number(row.story_points) || normalizeMatch(previous.tenrox_code) !== normalizeMatch(row.tenrox_code));
+  }).length;
+  return { rows: resultRows, planningRowsCreated, storiesAdjusted };
+}
+
+export function applyDefaultMapper(state) {
+  const config = getDefaultMapperConfig();
+  if (!config.mappings.length) throw new Error('Import a valid Default Mapper CSV before applying the mapper.');
+  const validated = validateMapperEntries(state, config.mappings, { skipUnknownResources: true });
+  const version = config.version || mapperVersion(validated.mappings);
+  const configuredResourceIds = new Set();
+  const outcomes = [];
+  let resourcesSkipped = new Set(config.mappings
+    .filter((mapping) => !findResourceByName(state, mapping.resource_name))
+    .map((mapping) => normalizeMatch(mapping.resource_name))).size;
+
+  validated.groups.forEach((group) => {
+    if (!group.resource) {
+      resourcesSkipped += 1;
+      return;
+    }
+    configuredResourceIds.add(group.resource.id);
+    const resourceRows = state.allocations.filter((row) => row.resource_id === group.resource.id);
+    const originalRows = resourceRows.filter((row) => !row.mapper_generated);
+    const previousGeneratedIds = new Set(resourceRows.filter((row) => row.mapper_generated).map((row) => row.id));
+    outcomes.push({ resourceId: group.resource.id, ...distributeMapperResource(state, group.resource, originalRows, previousGeneratedIds, group.mappings, version) });
+  });
+
+  const unconfiguredPlanningResourceIds = new Set(state.allocations
+    .filter((row) => !configuredResourceIds.has(row.resource_id) && !row.mapper_generated)
+    .map((row) => row.resource_id));
+  resourcesSkipped += unconfiguredPlanningResourceIds.size;
+  const nextAllocations = state.allocations.filter((row) => !configuredResourceIds.has(row.resource_id));
+  outcomes.forEach((outcome) => nextAllocations.push(...outcome.rows));
+  const summary = {
+    resources_processed: outcomes.length,
+    stories_adjusted: outcomes.reduce((sum, outcome) => sum + outcome.storiesAdjusted, 0),
+    planning_rows_created: outcomes.reduce((sum, outcome) => sum + outcome.planningRowsCreated, 0),
+    resources_skipped: resourcesSkipped,
+  };
+  state.allocations = nextAllocations;
+  return summary;
+}
+
 function snapshotKey(monthIndex, year) {
   const monthNames = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
   return `${SNAPSHOT_PREFIX}${monthNames[Number(monthIndex) || 0]}_${year}`;
@@ -133,12 +561,15 @@ function findProgramByName(state, name) {
 
 function findProgramByTenrox(state, tenroxCode) {
   const lookup = normalizeTenrox(tenroxCode).toLowerCase();
-  return state.programs.find((program) => normalizeTenrox(program.tenrox_code).toLowerCase() === lookup) || null;
+  return findProgramsByTenrox(state, tenroxCode)[0] || null;
 }
 
 function findProgramsByTenrox(state, tenroxCode) {
   const lookup = normalizeTenrox(tenroxCode).toLowerCase();
-  return state.programs.filter((program) => normalizeTenrox(program.tenrox_code).toLowerCase() === lookup);
+  return state.programs.filter((program) => (
+    normalizeTenrox(program.tenrox_code).toLowerCase() === lookup
+    && !['unknown', 'select program'].includes(normalizeMatch(program.name))
+  ));
 }
 
 function sortResources(resources) {
@@ -253,7 +684,9 @@ function upsertProgramRecord(state, { name, tenrox_code }, { updateExisting = tr
 function resolveProgramForImport(state, rawProgram, rawTenroxCode) {
   const normalizedProgram = normalizeName(rawProgram);
   const normalizedTenrox = normalizeTenrox(rawTenroxCode);
-  const byName = normalizedProgram ? findProgramByName(state, normalizedProgram) : null;
+  const byName = normalizedProgram && !['unknown', 'select program'].includes(normalizeMatch(normalizedProgram))
+    ? findProgramByName(state, normalizedProgram)
+    : null;
   if (byName) {
     return { name: byName.name, tenrox_code: normalizeTenrox(byName.tenrox_code || normalizedTenrox), program_id: byName.id, matching_program_ids: [] };
   }
@@ -279,16 +712,27 @@ function resolveProgramForImport(state, rawProgram, rawTenroxCode) {
 
 function createResolvedAllocation(state, allocation) {
   const resource = state.resources.find((item) => item.id === allocation.resource_id);
-  const program = state.programs.find((item) => item.id === allocation.program_id);
+  const candidateProgram = state.programs.find((item) => item.id === allocation.program_id);
+  const assignedProgram = candidateProgram && !['unknown', 'select program'].includes(normalizeMatch(candidateProgram.name))
+    ? candidateProgram
+    : null;
+  const tenroxResolution = assignedProgram ? null : resolveProgramForImport(state, '', allocation.tenrox_code);
+  const resolvedProgramId = assignedProgram?.id || tenroxResolution?.program_id || '';
+  const program = assignedProgram || state.programs.find((item) => item.id === resolvedProgramId);
+  const matchingProgramIds = assignedProgram
+    ? (allocation.matching_program_ids || [])
+    : (tenroxResolution?.program_id ? [] : (allocation.matching_program_ids?.length ? allocation.matching_program_ids : tenroxResolution?.matching_program_ids || []));
   const monthlyHours = Number(state.config.monthly_hours) || 0;
   const allocationPercentage = computeAllocation(allocation.story_points);
 
   return {
     ...allocation,
+    program_id: resolvedProgramId,
+    matching_program_ids: matchingProgramIds,
     resource_name: resource?.name || 'Unknown',
     region: resource?.region || 'Unknown',
-    program_name: program?.name || 'Unknown',
-    tenrox_code: normalizeTenrox(program?.tenrox_code || allocation.tenrox_code),
+    program_name: program?.name || tenroxResolution?.name || 'Unknown',
+    tenrox_code: normalizeTenrox(allocation.tenrox_code) !== 'N/A' ? normalizeTenrox(allocation.tenrox_code) : normalizeTenrox(program?.tenrox_code),
     user_story_title: normalizeName(allocation.user_story_title),
     allocation_percentage: allocationPercentage,
     hours: round2(allocationPercentage * monthlyHours),
@@ -446,6 +890,7 @@ export function previewAzureImport(state, rows) {
     const rawProgram = normalizeName(readAzureValue(row, ['program', 'program / area', 'area']));
     const tenroxCode = normalizeTenrox(readAzureValue(row, ['tenrox project id', 'tenrox code', 'tenroxcode', 'tenrox_project_id']));
     const userStoryTitle = normalizeName(readAzureValue(row, ['user story title', 'user_story_title', 'title']));
+    const workItemId = normalizeName(readAzureValue(row, ['id', 'work item id', 'work_item_id', 'workitemid', 'azure work item id']));
 
     if (!assignedTo || String(rawStoryPoints).trim() === '' || !Number.isFinite(storyPoints) || storyPoints <= 0) return [];
 
@@ -460,6 +905,7 @@ export function previewAzureImport(state, rows) {
       assigned_to_email: matchedResource?.email || parsedAssignedTo.email || '',
       raw_assigned_to: assignedTo,
       user_story_title: userStoryTitle,
+      work_item_id: workItemId,
       story_points: storyPoints,
       program: resolvedProgram.name,
       program_id: resolvedProgram.program_id,
@@ -497,6 +943,8 @@ function mergeAllocation(state, payload, existingId = null) {
             program_id: programId,
             story_points: storyPoints,
             user_story_title: normalizeName(payload.user_story_title),
+            work_item_id: normalizeName(payload.work_item_id ?? allocation.work_item_id),
+            default_mapper_source_points: payload.default_mapper_source_points ?? allocation.default_mapper_source_points,
             matching_program_ids: Array.isArray(payload.matching_program_ids) ? payload.matching_program_ids : [],
             tenrox_code: normalizeTenrox(payload.tenrox_code || allocation.tenrox_code),
           }
@@ -509,6 +957,7 @@ function mergeAllocation(state, payload, existingId = null) {
       program_id: programId,
       story_points: storyPoints,
       user_story_title: normalizeName(payload.user_story_title),
+      work_item_id: normalizeName(payload.work_item_id),
       matching_program_ids: Array.isArray(payload.matching_program_ids) ? payload.matching_program_ids : [],
       tenrox_code: normalizeTenrox(payload.tenrox_code),
     });
@@ -544,6 +993,10 @@ export function updateAllocationRecord(state, id, payload) {
             resource_id: payload.resource_id,
             story_points: Number(payload.story_points),
             user_story_title: payload.user_story_title ?? existing.user_story_title,
+            work_item_id: payload.work_item_id ?? existing.work_item_id,
+            default_mapper_source_points: existing.default_mapper_managed && Number(payload.story_points) !== Number(existing.story_points)
+              ? Number(payload.story_points)
+              : existing.default_mapper_source_points,
             matching_program_ids: payload.matching_program_ids ?? existing.matching_program_ids ?? [],
             tenrox_code: normalizeTenrox(payload.tenrox_code || existing.tenrox_code),
           }
@@ -558,6 +1011,10 @@ export function updateAllocationRecord(state, id, payload) {
     program_id: payload.program_id,
     story_points: Number(payload.story_points),
     user_story_title: payload.user_story_title ?? existing.user_story_title,
+    work_item_id: payload.work_item_id ?? existing.work_item_id,
+    default_mapper_source_points: existing.default_mapper_managed && Number(payload.story_points) !== Number(existing.story_points)
+      ? Number(payload.story_points)
+      : existing.default_mapper_source_points,
     matching_program_ids: payload.matching_program_ids ?? existing.matching_program_ids ?? [],
     tenrox_code: payload.tenrox_code ?? existing.tenrox_code,
   }, id);
@@ -587,6 +1044,7 @@ export function commitPreviewRows(state) {
         program_id: preview.program_id,
         story_points: Number(preview.story_points),
         user_story_title: preview.user_story_title,
+        work_item_id: preview.work_item_id,
         matching_program_ids: preview.matching_program_ids,
         tenrox_code: preview.tenrox_code,
       }));
@@ -602,6 +1060,7 @@ export function commitPreviewRows(state) {
           program_id: '',
           story_points: Number(preview.story_points),
           user_story_title: preview.user_story_title,
+          work_item_id: preview.work_item_id,
           matching_program_ids: preview.matching_program_ids,
           tenrox_code: preview.tenrox_code,
         },
@@ -624,6 +1083,7 @@ export function commitPreviewRows(state) {
       program_id: program.id,
       story_points: Number(preview.story_points),
       user_story_title: preview.user_story_title,
+      work_item_id: preview.work_item_id,
       matching_program_ids: preview.matching_program_ids,
       tenrox_code: preview.tenrox_code,
     }));

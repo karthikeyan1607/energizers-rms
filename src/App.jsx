@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, BarChart3, CalendarCog, ChartPie, Clock3, Database, Download, FileSpreadsheet, Gauge, LayoutDashboard, Plus, RefreshCcw, Save, TableProperties, Trash2, Upload, UsersRound } from 'lucide-react';
+import { AlertTriangle, BarChart3, CalendarCog, ChartPie, Clock3, Database, Download, Gauge, Info, LayoutDashboard, Pencil, Plus, RefreshCcw, Save, TableProperties, Trash2, Upload, UsersRound, X } from 'lucide-react';
 import { api } from './api.js';
 import { useRmsStore } from './store.js';
 import { num, pct } from './lib/format.js';
@@ -211,6 +211,7 @@ function ConfigBar() {
   const [monthlyHours, setMonthlyHours] = useState('');
   const [selectedMonth, setSelectedMonth] = useState(4);
   const [selectedYear, setSelectedYear] = useState(2026);
+  const [showDefaultMapper, setShowDefaultMapper] = useState(false);
 
   useEffect(() => {
     setTotalResources(config?.total_resources ?? '');
@@ -230,9 +231,122 @@ function ConfigBar() {
         <label className="field-label"><span>Month</span><select className="form-control w-36" value={selectedMonth} onChange={(event) => setSelectedMonth(Number(event.target.value))}>{MONTH_NAMES.map((month, index) => <option key={month} value={index}>{month}</option>)}</select></label>
         <label className="field-label"><span>Year</span><select className="form-control w-28" value={selectedYear} onChange={(event) => setSelectedYear(Number(event.target.value))}>{YEAR_OPTIONS.map((year) => <option key={year} value={year}>{year}</option>)}</select></label>
         <button title="Save configuration" className="button-primary h-10" onClick={() => updateConfig({ total_resources: totalResources === '' ? '' : Number(totalResources), monthly_hours: monthlyHours === '' ? '' : Number(monthlyHours), selected_month: selectedMonth, selected_year: selectedYear })}><Save size={16} /> Save</button>
+        <button type="button" className="button-secondary h-10" onClick={() => setShowDefaultMapper(true)}><TableProperties size={16} /> Default Mapper</button>
         {dashboard && <div className="capacity-callout"><Database size={21} /><span>Total capacity = <strong>{num((Number(totalResources) || 0) * (Number(monthlyHours) || 0))} hrs</strong></span></div>}
       </div>
+      {showDefaultMapper && <DefaultMapperModal onClose={() => setShowDefaultMapper(false)} />}
     </section>
+  );
+}
+
+function DefaultMapperModal({ onClose }) {
+  const { defaultMapperConfig, resources, importDefaultMapper, saveDefaultMapperMapping, deleteDefaultMapperMapping, exportDefaultMapper, applyDefaultMapper } = useRmsStore();
+  const [modalError, setModalError] = useState('');
+  const [importWarning, setImportWarning] = useState(null);
+  const [editorIndex, setEditorIndex] = useState(null);
+  const [draft, setDraft] = useState({ resource_id: '', tenrox_code: '', percentage: '' });
+  const mappings = defaultMapperConfig?.mappings || [];
+  const fileInput = useRef(null);
+  const startAdd = () => {
+    setModalError('');
+    setImportWarning(null);
+    setEditorIndex(-1);
+    setDraft({ resource_id: '', tenrox_code: '', percentage: '' });
+  };
+  const startEdit = (mapping, index) => {
+    setModalError('');
+    setImportWarning(null);
+    setEditorIndex(index);
+    setDraft({
+      resource_id: resources.find((resource) => resource.name.trim().toLowerCase() === mapping.resource_name.trim().toLowerCase())?.id || '',
+      tenrox_code: mapping.tenrox_code,
+      percentage: String(mapping.percentage),
+    });
+  };
+  const saveMapping = async (event) => {
+    event.preventDefault();
+    setModalError('');
+    const resource = resources.find((item) => item.id === draft.resource_id);
+    try {
+      await saveDefaultMapperMapping({ resource_name: resource?.name || '', tenrox_code: draft.tenrox_code, percentage: draft.percentage }, editorIndex === -1 ? null : editorIndex);
+      setEditorIndex(null);
+    } catch (error) {
+      setModalError(error.message || 'The mapping could not be saved.');
+    }
+  };
+  const removeMapping = async (index) => {
+    setModalError('');
+    setImportWarning(null);
+    try {
+      await deleteDefaultMapperMapping(index);
+      if (editorIndex === index) setEditorIndex(null);
+      else if (editorIndex !== null && editorIndex > index) setEditorIndex(editorIndex - 1);
+    } catch (error) {
+      setModalError(error.message || 'The mapping could not be deleted.');
+    }
+  };
+  const importFile = async (file) => {
+    if (!file) return;
+    setModalError('');
+    setImportWarning(null);
+    try {
+      const result = await importDefaultMapper(file);
+      if (result.importReport?.skipped_rows) setImportWarning(result.importReport);
+    } catch (error) {
+      setModalError(error.message || 'The Default Mapper CSV could not be imported.');
+    } finally {
+      if (fileInput.current) fileInput.current.value = '';
+    }
+  };
+  const applyMappings = async () => {
+    setModalError('');
+    try {
+      await applyDefaultMapper();
+      onClose();
+    } catch (error) {
+      setModalError(error.message || 'Default Mapper could not be applied.');
+    }
+  };
+
+  return (
+    <div className="mapper-modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
+      <section className="mapper-modal" role="dialog" aria-modal="true" aria-labelledby="default-mapper-title">
+        <div className="mapper-modal-header">
+          <div><h2 id="default-mapper-title">Default Mapper</h2><p>Set each resource's Tenrox code distribution across 10 Story Points.</p></div>
+          <button type="button" className="icon-button" aria-label="Close Default Mapper" onClick={onClose}><X size={18} /></button>
+        </div>
+        <div className="mapper-modal-actions">
+          <label className="button-secondary mapper-file-button"><Upload size={15} /> Import CSV<input ref={fileInput} type="file" accept=".csv,text/csv" onChange={(event) => importFile(event.target.files?.[0])} /></label>
+          <button type="button" className="button-secondary" onClick={() => exportDefaultMapper()}><Download size={15} /> Export CSV</button>
+          <button type="button" className="button-secondary" onClick={startAdd}><Plus size={15} /> Add Mapping</button>
+          <span className="mapper-modal-count">{mappings.length} saved mapping row(s)</span>
+        </div>
+        {modalError && <div className="mapper-modal-error" role="alert">{modalError}</div>}
+        {importWarning && <div className="mapper-import-warning" role="status">
+          <strong>CSV imported with warnings. {importWarning.loaded_rows} mapping rows loaded. {importWarning.skipped_rows} row(s) skipped.</strong>
+          {importWarning.unknown_resources.map((item) => <div key={item.resource_name.toLowerCase()}>Row{item.row_numbers.length === 1 ? '' : 's'} {item.row_numbers.join(', ')}: Resource '{item.resource_name}' was not found in Resource Master.</div>)}
+        </div>}
+        {editorIndex !== null && <form className="mapper-editor" onSubmit={saveMapping}>
+          <label className="mapper-editor-field"><span>Resource Name</span><SearchableResourceDropdown resources={resources} selectedId={draft.resource_id} onChange={(resource_id) => setDraft((current) => ({ ...current, resource_id }))} className="form-control mapper-editor-input" placeholder="Search resource" /></label>
+          <label className="mapper-editor-field"><span>Tenrox Code</span><input className="form-control mapper-editor-input" value={draft.tenrox_code} onChange={(event) => setDraft((current) => ({ ...current, tenrox_code: event.target.value }))} /></label>
+          <label className="mapper-editor-field mapper-percentage-field"><span>Percentage</span><input className="form-control mapper-editor-input" type="number" step="any" min="0" value={draft.percentage} onChange={(event) => setDraft((current) => ({ ...current, percentage: event.target.value }))} /></label>
+          <div className="mapper-editor-actions"><button type="submit" className="button-primary">Save Mapping</button><button type="button" className="button-secondary" onClick={() => { setEditorIndex(null); setModalError(''); }}>Cancel</button></div>
+        </form>}
+        <div className="grid-shell mapper-mappings-list">
+          <table className="data-table compact-table">
+            <thead><tr><th>Resource Name</th><th>Tenrox Code</th><th>Percentage</th><th>Actions</th></tr></thead>
+            <tbody>
+              {mappings.length === 0 && <tr><td colSpan="4" className="text-center text-graphite">No saved mappings. Import a Default Mapper CSV or add one.</td></tr>}
+              {mappings.map((mapping, index) => <tr key={`${mapping.resource_name}-${mapping.tenrox_code}-${index}`}><td>{mapping.resource_name}</td><td>{mapping.tenrox_code}</td><td>{mapping.percentage}</td><td><span className="mapper-row-actions"><button type="button" className="icon-button mapper-row-action" title="Edit mapping" aria-label={`Edit ${mapping.resource_name} ${mapping.tenrox_code}`} onClick={() => startEdit(mapping, index)}><Pencil size={14} /></button><button type="button" className="icon-button mapper-row-action mapper-delete-action" title="Delete mapping" aria-label={`Delete ${mapping.resource_name} ${mapping.tenrox_code}`} onClick={() => removeMapping(index)}><Trash2 size={14} /></button></span></td></tr>)}
+            </tbody>
+          </table>
+        </div>
+        <div className="mapper-modal-footer">
+          <span>CSV columns: Resource Name, Tenrox Code, Percentage. Each resource must total 100% to apply.</span>
+          <button type="button" className="button-primary" disabled={mappings.length === 0} onClick={applyMappings}>Apply Default Mapper</button>
+        </div>
+      </section>
+    </div>
   );
 }
 
@@ -353,6 +467,7 @@ function AllocationGrid({ overtimeMode, onOvertimeModeChange }) {
   const { dashboard, resources, programs, updateAllocation, createAllocation, deleteAllocation, clearCurrentPlanning } = useRmsStore();
   const [newRow, setNewRow] = useState({ resource_id: '', program_id: '', story_points: 1 });
   const [resourceSort, setResourceSort] = useState('asc');
+  const [resourceNameSearch, setResourceNameSearch] = useState('');
 
   const allocations = dashboard?.allocations || [];
   const resourceNameById = useMemo(
@@ -364,6 +479,10 @@ function AllocationGrid({ overtimeMode, onOvertimeModeChange }) {
     const rightName = resourceNameById[right.resource_id] || right.resource_name || '';
     const comparison = leftName.localeCompare(rightName);
     return resourceSort === 'asc' ? comparison : -comparison;
+  });
+  const visibleAllocations = sortedAllocations.filter((allocation) => {
+    const resourceName = resourceNameById[allocation.resource_id] || allocation.resource_name || '';
+    return resourceName.toLowerCase().includes(resourceNameSearch.trim().toLowerCase());
   });
 
   const saveAllocationPatch = (allocation, patch) => updateAllocation(allocation.id, {
@@ -419,11 +538,13 @@ function AllocationGrid({ overtimeMode, onOvertimeModeChange }) {
           <thead>
             <tr>
               <th>
-                Resource
-                <span className="sort-toggle">
-                  <button type="button" data-active={resourceSort === 'asc'} onClick={() => setResourceSort('asc')}>A-Z</button>
-                  <button type="button" data-active={resourceSort === 'desc'} onClick={() => setResourceSort('desc')}>Z-A</button>
-                </span>
+                <div className="allocation-resource-heading">
+                  <div className="allocation-resource-heading-top"><span>Resource</span><span className="sort-toggle">
+                    <button type="button" data-active={resourceSort === 'asc'} onClick={() => setResourceSort('asc')}>A-Z</button>
+                    <button type="button" data-active={resourceSort === 'desc'} onClick={() => setResourceSort('desc')}>Z-A</button>
+                  </span></div>
+                  <input className="allocation-resource-search" type="search" value={resourceNameSearch} onChange={(event) => setResourceNameSearch(event.target.value)} placeholder="Search name" aria-label="Search allocation rows by resource name" />
+                </div>
               </th>
               <th>Program</th>
               <th>Tenrox</th>
@@ -435,8 +556,8 @@ function AllocationGrid({ overtimeMode, onOvertimeModeChange }) {
             </tr>
           </thead>
           <tbody>
-            {sortedAllocations.length === 0 && <tr><td colSpan="8" className="empty-state"><TableProperties size={22} /><strong>No data available</strong><span>Add resources to start planning allocations.</span></td></tr>}
-            {sortedAllocations.map((allocation) => {
+            {visibleAllocations.length === 0 && <tr><td colSpan="8" className="empty-state"><TableProperties size={22} /><strong>{sortedAllocations.length === 0 ? 'No data available' : 'No matching resource names'}</strong><span>{sortedAllocations.length === 0 ? 'Add resources to start planning allocations.' : 'Try another resource name.'}</span></td></tr>}
+            {visibleAllocations.map((allocation) => {
               const draftAllocation = Number(allocation.story_points || 0) * 0.1;
               const matchingPrograms = !allocation.program_id && allocation.matching_program_ids?.length
                 ? programs.filter((program) => allocation.matching_program_ids.includes(program.id))
@@ -459,7 +580,7 @@ function AllocationGrid({ overtimeMode, onOvertimeModeChange }) {
                       onChange={(programId) => handleProgramChange(allocation, programId)}
                       className={`cell-input ${requiresProgramSelection ? 'border-amber-300 bg-amber-50' : ''}`}
                       allowEmpty={requiresProgramSelection}
-                      placeholder={allocation.program_id ? 'Search program' : allocation.program_name === 'Unknown' ? 'Unknown · search program' : requiresProgramSelection ? 'Select Program' : 'Search program'}
+                      placeholder={allocation.program_id ? 'Search program' : requiresProgramSelection ? 'Select Program' : allocation.program_name === 'Unknown' ? 'Unknown · search program' : 'Search program'}
                     />
                   </td>
                   <td className="whitespace-nowrap text-sm text-graphite">{allocation.tenrox_code || 'N/A'}</td>
@@ -660,8 +781,18 @@ function App() {
         {!loading && error && !dashboard && (
           <div className="rounded-lg border border-rose-200 bg-rose-50 p-6 text-rose-800">{error}</div>
         )}
-        <footer className="flex items-center gap-2 pb-4 text-xs text-graphite">
-          <FileSpreadsheet size={14} /> Excel export is generated directly in the browser from your saved RMS data.
+        <footer className="sitra-footer flex items-center gap-2 pb-4 text-xs text-graphite">
+          <span>© 2027 Caterpillar Inc. All rights reserved. | SIT Nexus | Made by SIT Energizers</span>
+          <details className="footer-about">
+            <summary aria-label="About SIT Nexus" title="About SIT Nexus"><Info size={14} /></summary>
+            <div className="footer-popover" role="region" aria-label="About SIT Nexus">
+              <strong>About SIT Nexus</strong>
+              <p>SIT Nexus is an internal SIT Energizers platform designed to simplify resource allocation, sprint planning and team coordination.</p>
+              <span>For queries or support:</span>
+              <strong>Karthikeyan R</strong>
+              <a href="mailto:Karthikeyan.r@cat.com">Karthikeyan.r@cat.com</a>
+            </div>
+          </details>
         </footer>
       </div>
     </main>
